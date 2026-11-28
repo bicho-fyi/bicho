@@ -151,7 +151,7 @@ For retry-safe occurrence counts, give each record a stable `log.record.uid` and
 
 Bicho preserves sanitized resources, instrumentation scopes, timestamp precision and raw stack text. The search index uses millisecond timestamps. Recognized stack formats also produce frames for grouping; other formats remain readable as text. Source-map enrichment needs matching debug IDs, which ordinary OTLP stack attributes do not supply.
 
-Requests are limited to 2 MiB on the wire and after decompression, 100 records per batch, 32 nesting levels and 20,000 structural values. A normalized record is limited to 1 MiB. Invalid known fields reject the batch before storage; ordinary low-severity logs use partial rejection. Derived stacks stop at 200 input lines or 100 recognized frames; the sanitized raw stack remains available.
+Requests are limited to 2 MiB on the wire and after decompression, 100 records per batch, 32 nesting levels and 20,000 structural values. A normalized record is limited to 1 MiB. Invalid known fields reject the batch before storage; ordinary low-severity logs use partial rejection. Derived stacks stop at 200 lines or 100 recognized frames. Bicho skips the V8 error header before counting lines and recognizes Firefox and Safari `function@URL:line:column` frames. The sanitized raw stack remains available.
 
 The bundled OTLP schemas and their upstream licenses are documented in [src/vendor/otlp](src/vendor/otlp/README.md).
 

@@ -72,23 +72,34 @@ function sanitize(value: unknown): unknown {
   }
   return Object.fromEntries(Object.entries(obj).map(([key, item]) => [key, sanitize(item)]));
 }
-function frames(stack: string): JsonObject[] {
+function frames(stack: string, message: unknown): JsonObject[] {
   const result: JsonObject[] = [];
+  const heading = /^[^:\r\n]{1,512}: /.exec(stack);
+  if (heading) {
+    const end = heading[0].length + (typeof message === "string" ? message.length : 0);
+    if (typeof message === "string" && stack.startsWith(message, heading[0].length) && /^\r?\n/.test(stack.slice(end, end + 2))) stack = stack.slice(end).trimStart();
+    else if (/^(?:[\w.]*Error|DOMException): /.test(stack)) {
+      const first = stack.search(/^[ \t]+at /m);
+      if (first >= 0) stack = stack.slice(first);
+    }
+  }
   let start = -1;
   for (const header of stack.matchAll(/^Traceback \(most recent call last\):\r?(?=\n[ \t]*File ")/gm)) start = header.index + header[0].length;
   let lines: string[];
-  if (start < 0) lines = stack.split("\n", 200);
+  if (start < 0) lines = stack.split(/\r?\n/, 200);
   else {
     const trace = stack.slice(start);
     const message = trace.search(/\n(?!File ")\S/);
     lines = trace.slice(0, message < 0 ? undefined : message).split(/\r?\n/).slice(-200).reverse();
   }
   for (const line of lines) {
-    const js = /^\s*at\s+(?:async\s+)?(?:(.*?)\s+\()?(.+?):(\d+):(\d+)\)?$/.exec(line);
+    const js = /^\s*at\s+(?:async\s+)?(?:(.*?)\s+\()?(.+?):(\d+):(\d+)\)?$/.exec(line)
+      ?? /^([^@\r\n]*)@((?:[a-z][\w+.-]*:\/\/|\/|\[inline\])[^\r\n]*):(\d+):(\d+)$/i.exec(line);
     const py = /^\s*File "(.+)", line (\d+), in (.+)$/.exec(line);
     const ruby = /^\s*(.+?):(\d+):in [`'](.+)'$/.exec(line);
     const php = /^#\d+\s+(.+)\((\d+)\):\s*(.+)$/.exec(line);
     const rust = /^\s*at (.+?):(\d+):(\d+)$/.exec(line);
+    if (js && (js[2]!.length > 4096 || (js[1]?.length ?? 0) > 512)) continue;
     if (js) result.push({ filename: js[2], function: js[1] ?? "", lineno: Number(js[3]), colno: Number(js[4]) });
     else if (py || ruby || php) { const m = (py ?? ruby ?? php)!; result.push({ filename: m[1], lineno: Number(m[2]), function: m[3] }); }
     else if (rust) result.push({ filename: rust[1], lineno: Number(rust[2]), colno: Number(rust[3]) });
@@ -112,7 +123,7 @@ async function normalize(capture: ReturnType<typeof records>[number], project: P
   const exception = ["exception.type", "exception.message", "exception.stacktrace"].some(key => typeof attrs[key] === "string" && attrs[key] !== "");
   if (!exception && severity < 17) return null;
   const id = uid === undefined ? crypto.randomUUID().replaceAll("-", "") : (await hash(JSON.stringify(["otlp", project.id, uid]))).slice(0, 32);
-  const derived = frames(typeof attrs["exception.stacktrace"] === "string" ? attrs["exception.stacktrace"] : "");
+  const derived = frames(typeof attrs["exception.stacktrace"] === "string" ? attrs["exception.stacktrace"] : "", attrs["exception.message"]);
   const tags = Object.fromEntries(Object.entries({ ...res, ...attrs }).filter(([key, value]) => key.length <= 128 && ["string", "number", "boolean"].includes(typeof value) && String(value).length <= 512).slice(0, 32));
   const nanos = BigInt(String(log.timeUnixNano ?? "0")) || BigInt(String(log.observedTimeUnixNano ?? "0"));
   const body = log.body ? anyValue(object(log.body)) : "Unknown error";

@@ -173,6 +173,9 @@ test("batch limits, protobuf errors and browser preflight keep protocol response
 
 test.each([
   ["    at async app.js:43426:3\n    at caller (outer.js:12:4)", { filename: "app.js", function: "", lineno: 43426, colno: 3 }],
+  ["charge@https://example.test/app.js:14:7\n@https://example.test/index.js:2:8", { filename: "https://example.test/app.js", function: "charge", lineno: 14, colno: 7 }],
+  ["@https://example.test/app.js:29:4", { filename: "https://example.test/app.js", function: "", lineno: 29, colno: 4 }],
+  ["RangeError: too many\r\n    at checkout (app.js:10:2)\r\n    at next (app.js:30:4)", { filename: "app.js", function: "checkout", lineno: 10, colno: 2 }],
   ["    at async checkout (app.js:10:2)", { filename: "app.js", function: "checkout", lineno: 10, colno: 2 }],
   ["    at async https://example.test/app.js:10:2", { filename: "https://example.test/app.js", function: "", lineno: 10, colno: 2 }],
   ["    at /app/async app.js:10:2", { filename: "/app/async app.js", function: "", lineno: 10, colno: 2 }],
@@ -180,6 +183,7 @@ test.each([
   ["app.rb:12:in `checkout'", { filename: "app.rb", lineno: 12, function: "checkout" }],
   ["#0 /app/index.php(15): checkout()", { filename: "/app/index.php", lineno: 15, function: "checkout()" }],
   ["   at src/main.rs:18:4", { filename: "src/main.rs", lineno: 18, colno: 4 }],
+  [`charge@https://example.test/${"a".repeat(4096)}:14:7\nnext@https://example.test/app.js:3:8`, { filename: "https://example.test/app.js", function: "next", lineno: 3, colno: 8 }],
   ["unrecognized native stack", null],
 ])("natural stacks retain raw text and only derive recognized coordinates %#", async (stack, frame) => {
   const { env, sqlite } = bindings();
@@ -190,6 +194,24 @@ test.each([
     expect(stored.otlp.logRecord.attributes[0].value.stringValue).toBe(stack);
     if (frame) expect(stored.derived.frames[0]).toMatchObject(frame);
     else expect(stored.derived.frames).toEqual([]);
+  } finally { sqlite.close(); }
+});
+
+test.each([true, false])("multiline V8 headers do not consume the frame budget (message attribute: %s)", async hasMessage => {
+  const { env, sqlite } = bindings();
+  try {
+    const message = (hasMessage ? "validation\n    at example (docs.js:5:7)\n" : "validation\n") + "detail\n".repeat(210);
+    for (const leaf of ["charge", "refund"]) {
+      const stack = `TypeError: ${message}\n    at ${leaf} (app.js:12:4)`;
+      const attributes = [attr("exception.stacktrace", stack), ...(hasMessage ? [attr("exception.message", message)] : [])];
+      expect((await send(env, request([{ attributes }]))).status).toBe(200);
+    }
+    expect(sqlite.prepare("SELECT event_count FROM issues").all()).toEqual([{ event_count: 1 }, { event_count: 1 }]);
+    for (const { id } of sqlite.prepare("SELECT id FROM events").all()) {
+      const stored = await evidence(env, sqlite, id);
+      expect(stored.derived.frames).toHaveLength(1);
+      expect(stored.derived.frames[0].filename).toBe("app.js");
+    }
   } finally { sqlite.close(); }
 });
 
