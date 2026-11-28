@@ -8,9 +8,11 @@ import { bindings } from "./helpers.js";
 const attr = (key, stringValue) => ({ key, value: { stringValue } });
 const request = records => ({ resourceLogs: [{ resource: { attributes: [attr("service.name", "checkout"), attr("service.version", "v1"), attr("deployment.environment.name", "production")] }, scopeLogs: [{ scope: { name: "test" }, logRecords: records }] }] });
 const record = uid => ({ timeUnixNano: "1720000000123456789", severityNumber: 9, attributes: [attr("exception.type", "TypeError"), attr("exception.message", "broken"), attr("exception.stacktrace", "TypeError: broken\n    at main (app.js:10:2)"), attr("log.record.uid", uid)] });
-const send = (env, input, headers = {}) => worker.fetch(new Request("https://bicho.test/v1/logs", { method: "POST", headers: { "Content-Type": "application/json", "X-Bicho-Key": "public", ...headers }, body: JSON.stringify(input) }), env);
-const evidence = async (env, sqlite) => {
-  const { id } = sqlite.prepare("SELECT id FROM events LIMIT 1").get();
+const send = (env, input, headers = {}) => {
+  const body = headers["Content-Type"] === "application/x-protobuf" ? toBinary(LogsRequest, fromJson(LogsRequest, input)) : JSON.stringify(input);
+  return worker.fetch(new Request("https://bicho.test/v1/logs", { method: "POST", headers: { "Content-Type": "application/json", "X-Bicho-Key": "public", ...headers }, body }), env);
+};
+const evidence = async (env, sqlite, id = sqlite.prepare("SELECT id FROM events LIMIT 1").get().id) => {
   return (await worker.fetch(new Request(`https://bicho.test/api/1/events/${id}`, { headers: { Authorization: "Bearer admin-test-token" } }), env)).json();
 };
 
@@ -20,8 +22,7 @@ test.each(["application/json", "application/x-protobuf"])("OTLP %s supports batc
     const input = request([record("one"), { severityNumber: 9, body: { stringValue: "ordinary log" } }]);
     input.resourceLogs[0].scopeLogs.push({ logRecords: [{ severityNumber: 21, body: { stringValue: "plain fatal" } }] });
     input.resourceLogs.push({ scopeLogs: [{ logRecords: [record("two")] }] });
-    const body = contentType === "application/json" ? JSON.stringify(input) : toBinary(LogsRequest, fromJson(LogsRequest, input));
-    const response = await worker.fetch(new Request("https://bicho.test/v1/logs", { method: "POST", headers: { "Content-Type": contentType, "X-Bicho-Key": "public" }, body }), env);
+    const response = await send(env, input, { "Content-Type": contentType });
     expect(response.status).toBe(200);
     const result = contentType === "application/json" ? await response.json() : fromBinary(LogsResponse, new Uint8Array(await response.arrayBuffer()));
     expect(String(result.partialSuccess.rejectedLogRecords)).toBe("1");
@@ -49,13 +50,12 @@ test("typed credentials and nested structured bodies are filtered before storage
 test.each(["application/json", "application/x-protobuf"])("OTLP %s filters sensitive HTTP header attributes everywhere", async contentType => {
   const { env, sqlite } = bindings();
   try {
-    const headers = ["http.request.header.cookie", "http.response.header.set-cookie", "http.request.header.authorization", "http.request.header.proxy-authorization", "http.request.header.x-api-key"];
+    const headers = ["http.request.header.cookie", "http.response.header.set-cookie", "http.request.header.authorization", "http.request.header.proxy-authorization", "http.request.header.x-api-key", "http.request.header.x-bicho-secret"];
     const sensitive = headers.map(key => ({ key, value: { arrayValue: { values: [{ stringValue: "private-header-value" }] } } }));
     const input = request([{ severityNumber: 17, body: { kvlistValue: { values: sensitive } }, attributes: [...sensitive, attr("http.request.header.content-type", "application/json"), attr("HTTP.RESPONSE.HEADER.X-API-KEY", "private-scalar-value")] }]);
     input.resourceLogs[0].resource.attributes.push(...sensitive);
     input.resourceLogs[0].scopeLogs[0].scope.attributes = sensitive;
-    const body = contentType === "application/json" ? JSON.stringify(input) : toBinary(LogsRequest, fromJson(LogsRequest, input));
-    const response = await worker.fetch(new Request("https://bicho.test/v1/logs", { method: "POST", headers: { "Content-Type": contentType, "X-Bicho-Key": "public" }, body }), env);
+    const response = await send(env, input, { "Content-Type": contentType });
     expect(response.status).toBe(200);
     const stored = await evidence(env, sqlite);
     expect(JSON.stringify(stored)).not.toContain("private-header-value");
@@ -82,6 +82,21 @@ test.each([
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ code: 3 });
     expect(sqlite.prepare("SELECT count(*) AS n FROM events").get().n).toBe(0);
+  } finally { sqlite.close(); }
+});
+
+test.each(["application/json", "application/x-protobuf"])("OTLP %s rejects invalid UID variants before storing any occurrences", async contentType => {
+  const { env, sqlite, blobs } = bindings();
+  try {
+    for (const value of [{ intValue: "42" }, { bytesValue: "YQ==" }, {}, null, { stringValue: "" }, { stringValue: "Bearer ".padEnd(513, "x") }]) {
+      const input = request([record("42"), { severityNumber: 17, attributes: [{ key: "log.record.uid", value }] }]);
+      expect((await send(env, input, { "Content-Type": contentType })).status).toBe(400);
+    }
+    expect(sqlite.prepare("SELECT count(*) AS n FROM events").get().n).toBe(0);
+    expect(blobs.size).toBe(0);
+    const uid = "Bearer ".padEnd(512, "x");
+    for (const type of [contentType, "application/json"]) expect((await send(env, request([record(uid)]), { "Content-Type": type })).status).toBe(200);
+    expect(sqlite.prepare("SELECT id FROM events").all()).toEqual([{ id: (await hash(JSON.stringify(["otlp", "1", uid]))).slice(0, 32) }]);
   } finally { sqlite.close(); }
 });
 
@@ -157,7 +172,7 @@ test("batch limits, protobuf errors and browser preflight keep protocol response
 
 
 test.each([
-  ["    at async app.js:43426:3", { filename: "app.js", function: "", lineno: 43426, colno: 3 }],
+  ["    at async app.js:43426:3\n    at caller (outer.js:12:4)", { filename: "app.js", function: "", lineno: 43426, colno: 3 }],
   ["    at async checkout (app.js:10:2)", { filename: "app.js", function: "checkout", lineno: 10, colno: 2 }],
   ["    at async https://example.test/app.js:10:2", { filename: "https://example.test/app.js", function: "", lineno: 10, colno: 2 }],
   ["    at /app/async app.js:10:2", { filename: "/app/async app.js", function: "", lineno: 10, colno: 2 }],
@@ -175,6 +190,25 @@ test.each([
     expect(stored.otlp.logRecord.attributes[0].value.stringValue).toBe(stack);
     if (frame) expect(stored.derived.frames[0]).toMatchObject(frame);
     else expect(stored.derived.frames).toEqual([]);
+  } finally { sqlite.close(); }
+});
+
+test("deep Python tracebacks group by their newest frame and retain the raw stack", async () => {
+  const { env, sqlite } = bindings();
+  try {
+    const callers = Array.from({ length: 210 }, (_, i) => `  File "app.py", line ${i + 1}, in caller`).join("\n");
+    const stack = leaf => `Traceback (most recent call last):\n${callers}\n  File "app.py", line 211, in ${leaf}\nRuntimeError: expected Traceback (most recent call last):\n${"detail\n".repeat(210)}`;
+    const records = ["charge", "refund"].map(leaf => ({ attributes: [attr("log.record.uid", leaf), attr("exception.type", "RuntimeError"), attr("exception.message", "broken"), attr("exception.stacktrace", stack(leaf))] }));
+    expect((await send(env, request(records))).status).toBe(200);
+    expect(sqlite.prepare("SELECT event_count FROM issues").all()).toEqual([{ event_count: 1 }, { event_count: 1 }]);
+    for (const { id } of sqlite.prepare("SELECT id FROM events").all()) {
+      const stored = await evidence(env, sqlite, id);
+      const leaf = stored.tags["log.record.uid"];
+      expect(stored.otlp.logRecord.attributes.find(pair => pair.key === "exception.stacktrace").value.stringValue).toBe(stack(leaf));
+      expect(stored.derived.frames).toHaveLength(100);
+      expect(stored.derived.frames[0]).toEqual({ filename: "app.py", lineno: 211, function: leaf });
+      expect(stored.derived.frames.at(-1).lineno).toBe(112);
+    }
   } finally { sqlite.close(); }
 });
 

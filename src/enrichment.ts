@@ -1,4 +1,4 @@
-import { TraceMap, decodedMappings, originalPositionFor, sourceContentFor, type EncodedSourceMap } from "@jridgewell/trace-mapping";
+import { TraceMap, decodedMappings, traceSegment, type EncodedSourceMap } from "@jridgewell/trace-mapping";
 import { HttpError, object, type JsonObject } from "./http.ts";
 import type { Env, Project } from "./core.ts";
 import { readBody, readJson, putJson, redact, boundedEvidence } from "./payload.ts";
@@ -140,7 +140,6 @@ async function enrich(env: Env, candidate: Candidate, budget: { lookups: number 
   const results: FrameResult[] = previous ? previous.frames as FrameResult[] : [];
   let bytes = results.reduce((sum, frame) => sum + encoder.encode(JSON.stringify(frame)).length, 0);
   let mapped = results.filter(frame => frame.mapped).length;
-  let missing = results.some(frame => frame.reason === "missing_source_map");
   let invalid = results.some(frame => frame.reason && !["missing_source_map", "no_source_map_reference"].includes(frame.reason));
   let supported = previous?.supported === true;
   let paused = false;
@@ -184,18 +183,18 @@ async function enrich(env: Env, candidate: Candidate, budget: { lookups: number 
           cache.set(cacheKey, trace);
         }
         const trace = cache.get(cacheKey)!;
-        if (!trace) { result.reason = "missing_source_map"; missing = true; }
+        if (!trace) result.reason = "missing_source_map";
         else {
-          const original = originalPositionFor(trace, { line: frame.lineno, column: frame.colno - 1 });
-          if (original.source === null || original.line === null || original.column === null) { result.reason = "unmapped_position"; invalid = true; }
+          const segment = traceSegment(trace, frame.lineno - 1, frame.colno - 1);
+          if (!segment || segment.length === 1) { result.reason = "unmapped_position"; invalid = true; }
           else {
-            result.mapped = { filename: original.source, function: original.name, lineno: original.line, colno: original.column + 1, pre_context: [], context_line: null, post_context: [] };
-            const source = sourceContentFor(trace, original.source);
-            if (source === null) result.context_missing = true;
+            const [, sourceIndex, index, column, name] = segment;
+            result.mapped = { filename: trace.resolvedSources[sourceIndex], function: name === undefined ? null : trace.names[name], lineno: index + 1, colno: column + 1, pre_context: [], context_line: null, post_context: [] };
+            const source = trace.sourcesContent?.[sourceIndex];
+            if (source == null) result.context_missing = true;
             else {
-              if (source !== contextSource) { contextSource = source; contextLines = source.split(/\r\n|\n|\r/); }
+              if (source !== contextSource) { contextSource = source; contextLines = source.split(/\r\n|[\r\n\u2028\u2029]/); }
               const lines = contextLines;
-              const index = original.line - 1;
               if (index >= lines.length) result.context_missing = true;
               else {
                 const clip = (line: string) => {
@@ -219,7 +218,8 @@ async function enrich(env: Env, candidate: Candidate, budget: { lookups: number 
     bytes += size;
     results.push(safe);
   }
-  const status = paused ? "pending" : truncated ? "failed" : missing ? "pending" : invalid ? "failed" : mapped ? "succeeded" : "not_applicable";
+  const missing = results.some(frame => frame.reason === "missing_source_map");
+  const status = paused || missing ? "pending" : truncated || invalid ? "failed" : mapped ? "succeeded" : "not_applicable";
   return { version: 1, status, frames: results, total_frames: total, processed_frames: results.length, mapped_frames: results.filter(frame => frame.mapped).length, truncated, truncation_reason: truncationReason, incomplete: truncated || results.some(frame => frame.reason || frame.context_missing || frame.context_truncated || frame.captured_truncated), supported };
 }
 

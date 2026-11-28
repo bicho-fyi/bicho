@@ -105,15 +105,18 @@ export async function ingestSentry(request: Request, env: Env, id: string, store
   const project = await authenticate(request, env, id, parsed.headers);
   const events: Awaited<ReturnType<typeof prepareEvent>>[] = [];
   const discarded: Record<string, number> = Object.create(null);
+  let inheritedId = false;
   for (const item of parsed.items) {
     if (item.type !== "event") { discarded[item.type] = (discarded[item.type] ?? 0) + 1; continue; }
     if (item.bytes.length > 1024 * 1024) throw new HttpError(413, "Sentry event exceeds size limit");
     const event = json(item.bytes);
     if (event.type !== undefined && !["default", "error"].includes(String(event.type))) { discarded.unsupported_event = (discarded.unsupported_event ?? 0) + 1; continue; }
+    if (event.event_id === undefined && parsed.headers.event_id !== undefined) inheritedId = true;
     const prepared = await prepareEvent({ ...event, payload_format: "sentry.event" }, parsed.headers);
     if (encoder.encode(JSON.stringify(prepared.payload)).length > 1024 * 1024) throw new HttpError(413, "Sentry event exceeds size limit");
     events.push(prepared);
   }
+  if (inheritedId && events.length > 1) throw new HttpError(400, "Ambiguous envelope event ID");
   const accepted: string[] = [];
   let failure: Response | undefined;
   for (const event of events) {

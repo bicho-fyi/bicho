@@ -33,25 +33,30 @@ function text(value: unknown, max = 512): string | null {
   return value;
 }
 
-
-
-export async function prepareEvent(event: JsonObject, headers: JsonObject) {
-  event = object(redact(event));
-  const rawId = event.event_id ?? headers.event_id ?? crypto.randomUUID().replaceAll("-", "");
-  if (typeof rawId !== "string" || !/^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(rawId)) {
+function normalizeEventId(value: unknown) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(value)) {
     throw new HttpError(400, "Invalid event ID");
   }
-  if (event.event_id !== undefined && headers.event_id !== undefined && event.event_id !== headers.event_id) {
+  return value.replaceAll("-", "").toLowerCase();
+}
+
+export async function prepareEvent(input: JsonObject, headers: JsonObject) {
+  const event = object(redact(input));
+  const eventId = normalizeEventId(event.event_id);
+  const headerId = normalizeEventId(headers.event_id);
+  if (eventId && headerId && eventId !== headerId) {
     throw new HttpError(400, "Conflicting event IDs");
   }
-  const id = rawId.replaceAll("-", "").toLowerCase();
+  const id = eventId ?? headerId ?? crypto.randomUUID().replaceAll("-", "");
   const values = Array.isArray(event.exception) ? event.exception : event.exception == null ? [] : object(event.exception).values;
   if (values !== undefined && !Array.isArray(values)) throw new HttpError(400, "Invalid exceptions");
   const exception = Array.isArray(values) && values.length ? object(values.at(-1)) : {};
   const type = text(exception.type) ?? "Error";
   const logentry = event.logentry === undefined ? {} : object(event.logentry);
   const rawMessage = event.message !== null && typeof event.message === "object" ? object(event.message) : { message: event.message };
-  const message = text(exception.value, 16384) ?? text(rawMessage.formatted, 16384) ?? text(rawMessage.message, 16384) ?? text(logentry.formatted, 16384) ?? text(logentry.message, 16384) ?? "Unknown error";
+  const message = exception.value ?? rawMessage.formatted ?? rawMessage.message ?? logentry.formatted ?? logentry.message ?? "Unknown error";
+  if (typeof message !== "string") throw new HttpError(400, "Invalid string field");
   const stack = exception.stacktrace ?? event.stacktrace;
   const frames = stack === undefined ? [] : object(stack).frames;
   if (frames !== undefined && !Array.isArray(frames)) throw new HttpError(400, "Invalid stack frames");
@@ -82,14 +87,15 @@ export async function prepareEvent(event: JsonObject, headers: JsonObject) {
   const tags = event.tags === undefined ? [] : Array.isArray(event.tags) ? event.tags : Object.entries(object(event.tags));
   if (tags.length > 100) throw new HttpError(400, "Too many tags");
   const indexedTags = new Map<string, string>();
-  for (const pair of tags) {
-    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !pair[0] || pair[0].length > 128 ||
-        !["string", "number", "boolean"].includes(typeof pair[1]) || String(pair[1]).length > 512) throw new HttpError(400, "Invalid tags");
+  for (const [i, pair] of tags.entries()) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !pair[0] || pair[0].length > 128) throw new HttpError(400, "Invalid tags");
+    if ((Array.isArray(input.tags) ? input.tags[i][1] : object(input.tags)[pair[0]]) === null) continue;
+    if (!["string", "number", "boolean"].includes(typeof pair[1]) || String(pair[1]).length > 512) throw new HttpError(400, "Invalid tags");
     indexedTags.set(pair[0], String(pair[1]));
   }
   const hasDebugId = (value: unknown): boolean => Array.isArray(value) ? value.some(hasDebugId) :
     value !== null && typeof value === "object" && (typeof (value as JsonObject).debug_id === "string" || Object.values(value).some(hasDebugId));
-  return { id, fingerprint, type, message, tags: indexedTags, enrichment: hasDebugId(event) ? "pending" : "not_applicable",
+  return { id, fingerprint, type, message: message.slice(0, 16384), tags: indexedTags, enrichment: hasDebugId(event) ? "pending" : "not_applicable",
     title: `${type}: ${message}`.slice(0, 512), timestamp, received, level,
     environment: text(event.environment), release: text(event.release), payload: { ...event, event_id: id } };
 }

@@ -50,6 +50,59 @@ test("Sentry envelopes/store preserve sanitized evidence, grouping, retries and 
   } finally { sqlite.close(); }
 });
 
+test("Sentry clips only the message index, not sanitized evidence or grouping", async () => {
+  const { sqlite, call, send } = setup();
+  try {
+    const prefix = "x".repeat(17000) + " Bearer private ";
+    for (const [id, suffix] of [["a", "one"], ["b", "two"]]) {
+      const value = { event_id: id.repeat(32), logentry: { formatted: prefix + suffix } };
+      assert.equal((await send(envelope([["event", value]]))).status, 200);
+      const stored = await (await call(`/api/1/events/${value.event_id}`, { headers: admin })).json();
+      assert.equal(stored.logentry.formatted, prefix.replace("private", "[Filtered]") + suffix);
+      assert.equal(sqlite.prepare("SELECT message FROM events WHERE id = ?").get(value.event_id).message, prefix.slice(0, 16384));
+    }
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM issues").get().n, 2);
+  } finally { sqlite.close(); }
+});
+
+test("Sentry compares validated canonical IDs and deduplicates equivalent retries", async () => {
+  const { sqlite, send } = setup();
+  try {
+    const id = "abcdef0123456789abcdef0123456789";
+    const uuid = "ABCDEF01-2345-6789-ABCD-EF0123456789";
+    const malformed = "ABCDEF0-12345-6789-ABCD-EF0123456789";
+    for (const [itemId, headerId] of [[id, malformed], [malformed, id], [id, "b".repeat(32)], [null, id], [id, null]]) {
+      assert.equal((await send(envelope([["event", { event_id: itemId }]], { event_id: headerId }))).status, 400);
+    }
+    for (const [itemId, headerId] of [[id, uuid], [uuid, id], [undefined, uuid]]) {
+      const res = await send(envelope([["session", {}], ["event", { event_id: itemId }]], { event_id: headerId }));
+      assert.equal(res.status, 200);
+      assert.deepEqual((await res.json()).accepted, [id]);
+    }
+    assert.equal(sqlite.prepare("SELECT event_count FROM issues").get().event_count, 1);
+  } finally { sqlite.close(); }
+});
+
+test("Sentry rejects ambiguous envelope ID fallback before writing any event", async () => {
+  const { sqlite, blobs, send } = setup();
+  try {
+    const a = event("a"), b = event("b");
+    for (const first of [{ message: "first" }, a]) {
+      const res = await send(envelope([["event", first], ["event", { message: "second" }]], { event_id: a.event_id }));
+      assert.equal(res.status, 400);
+      assert.equal(sqlite.prepare("SELECT count(*) AS n FROM events").get().n, 0);
+      assert.equal(blobs.size, 0);
+    }
+    const batch = envelope([["event", a], ["event", b], ["event", a]]);
+    for (const body of [batch, batch]) {
+      const res = await send(body);
+      assert.deepEqual((await res.json()).accepted, [a.event_id, b.event_id, a.event_id]);
+    }
+    assert.equal(sqlite.prepare("SELECT event_count FROM issues").get().event_count, 2);
+    assert.equal(blobs.size, 2);
+  } finally { sqlite.close(); }
+});
+
 test("Sentry auth accepts query/header/self-auth envelopes and rejects credential or project disagreement", async () => {
   const { sqlite, send } = setup();
   try {
@@ -93,6 +146,7 @@ test("Sentry framing, gzip/deflate, preflight and malformed batches are bounded 
       [Buffer.from('{}\n{"type":"event"}'), 400],
       [envelope([["event", event("c")], ["event", { event_id: "bad" }]]), 400],
       [envelope([["event", event("c")], ["event", { timestamp: "bad" }]]), 400],
+      ...[[["", null]], [["region"]], [["region", null, 1]], [["region", {}]]].map(tags => [envelope([["event", { tags }]]), 400]),
       [envelope([["event", { extra: JSON.parse('['.repeat(33) + '0' + ']'.repeat(33)) }]]), 400],
       [envelope([["event", { extra: Array(20001).fill(0) }]]), 400],
       [envelope([["event", { message: "x".repeat(1024 * 1024) }]]), 413],

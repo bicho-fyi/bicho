@@ -74,7 +74,16 @@ function sanitize(value: unknown): unknown {
 }
 function frames(stack: string): JsonObject[] {
   const result: JsonObject[] = [];
-  for (const line of stack.split("\n").slice(0, 200)) {
+  let start = -1;
+  for (const header of stack.matchAll(/^Traceback \(most recent call last\):\r?(?=\n[ \t]*File ")/gm)) start = header.index + header[0].length;
+  let lines: string[];
+  if (start < 0) lines = stack.split("\n", 200);
+  else {
+    const trace = stack.slice(start);
+    const message = trace.search(/\n(?!File ")\S/);
+    lines = trace.slice(0, message < 0 ? undefined : message).split(/\r?\n/).slice(-200).reverse();
+  }
+  for (const line of lines) {
     const js = /^\s*at\s+(?:async\s+)?(?:(.*?)\s+\()?(.+?):(\d+):(\d+)\)?$/.exec(line);
     const py = /^\s*File "(.+)", line (\d+), in (.+)$/.exec(line);
     const ruby = /^\s*(.+?):(\d+):in [`'](.+)'$/.exec(line);
@@ -85,9 +94,16 @@ function frames(stack: string): JsonObject[] {
     else if (rust) result.push({ filename: rust[1], lineno: Number(rust[2]), colno: Number(rust[3]) });
     if (result.length === 100) break;
   }
-  return stack.includes("Traceback (most recent call last):") ? result.reverse() : result;
+  return result;
 }
 async function normalize(capture: ReturnType<typeof records>[number], project: Project) {
+  let uid: string | undefined;
+  for (const pair of (capture.logRecord.attributes ?? []) as JsonObject[]) {
+    if (pair.key !== "log.record.uid") continue;
+    const value = object(pair.value ?? {}).stringValue;
+    if (typeof value !== "string" || !value.length || value.length > 512) throw new HttpError(400, "Invalid log.record.uid");
+    uid = value;
+  }
   const captured = object(sanitize(capture));
   const log = object(captured.logRecord);
   const attrs = attributes(log.attributes);
@@ -95,8 +111,6 @@ async function normalize(capture: ReturnType<typeof records>[number], project: P
   const severity = Number(log.severityNumber ?? 0);
   const exception = ["exception.type", "exception.message", "exception.stacktrace"].some(key => typeof attrs[key] === "string" && attrs[key] !== "");
   if (!exception && severity < 17) return null;
-  const uid = attributes(capture.logRecord.attributes)["log.record.uid"];
-  if (uid !== undefined && (typeof uid !== "string" || !uid.length || uid.length > 512)) throw new HttpError(400, "Invalid log.record.uid");
   const id = uid === undefined ? crypto.randomUUID().replaceAll("-", "") : (await hash(JSON.stringify(["otlp", project.id, uid]))).slice(0, 32);
   const derived = frames(typeof attrs["exception.stacktrace"] === "string" ? attrs["exception.stacktrace"] : "");
   const tags = Object.fromEntries(Object.entries({ ...res, ...attrs }).filter(([key, value]) => key.length <= 128 && ["string", "number", "boolean"].includes(typeof value) && String(value).length <= 512).slice(0, 32));

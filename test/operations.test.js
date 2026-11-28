@@ -170,8 +170,8 @@ test("invalid tags, normalized invalid dates, and excessive nesting fail before 
 test("credential filtering precedes gzip storage and indexing, and tags are searchable metadata", async () => {
   const { default: app } = await import("../src/index.ts");
   const { sqlite, blobs, env } = bindings();
-  const event = { event_id: "a".repeat(32), message: "failure Bearer abc123", tags: { route: "/checkout", api_key: "do-not-store" },
-    request: { query_string: "access%5Ftoken=private&visible=yes&api_key=private", url: "https://user:password@example.test/?access_token=private&visible=yes", headers: [["Authorization", "Bearer private"], ["Cookie", "session=private"]] },
+  const event = { event_id: "a".repeat(32), message: "failure Bearer abc123", tags: { route: "/checkout", api_key: "do-not-store", "http.request.header.x-bicho-secret": "test-value" },
+    request: { query_string: "access%5Ftoken=private&visible=yes&api_key=private", url: "https://user:password@example.test/?access_token=private&visible=yes", cookies: { sid: "test-value" }, headers: [["Authorization", "Bearer private"], ["Cookie", "session=private"], ["X-Bicho-Secret", "test-value"]] },
     extra: { password: "private", nested: { refresh_token: "private" }, ordinary: "keep" } };
   const response = await capture(env, event);
   assert.equal(response.status, 200, await response.text());
@@ -181,6 +181,9 @@ test("credential filtering precedes gzip storage and indexing, and tags are sear
   assert.equal(stored.extra.password, "[Filtered]");
   assert.equal(stored.extra.nested.refresh_token, "[Filtered]");
   assert.equal(stored.extra.ordinary, "keep");
+  assert.equal(stored.request.cookies, "[Filtered]");
+  assert.deepEqual(stored.request.headers.at(-1), ["X-Bicho-Secret", "[Filtered]"]);
+  assert.equal(sqlite.prepare("SELECT value FROM event_tags WHERE key='http.request.header.x-bicho-secret'").get().value, "[Filtered]");
   assert.equal(stored.request.query_string, "access%5Ftoken=[Filtered]&visible=yes&api_key=[Filtered]");
   assert.equal(stored.message, "failure Bearer [Filtered]");
   assert.equal(stored.tags.api_key, "[Filtered]");

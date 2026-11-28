@@ -159,6 +159,17 @@ test("concurrent registrations retain only the canonical object including upperc
   assert.equal(b.blobs.size, 2);
 });
 
+test("duplicate source filenames use the embedded content of the mapped segment", async () => {
+  const { uploadSourceMap, processEnrichment } = await module();
+  const b = bindings();
+  await uploadSourceMap(request({ ...map, sources: ["same.js", "same.js"], sourcesContent: ["first", "second"], mappings: "AAAA,KCAA" }), b.env, project, id);
+  await event(b, "duplicates", { stacktrace: { frames: [frame({ colno: 1 }), frame()] } });
+  await processEnrichment(b.env);
+  const { frames } = await readJson(b.env, row(b, "duplicates").enrichment_key);
+  assert.deepEqual(frames.map(f => [f.mapped.filename, f.mapped.context_line]), [["same.js", "first"], ["same.js", "second"]]);
+  b.sqlite.close();
+});
+
 test("associates exact debug image filenames across exception and thread chains", async () => {
   const { uploadSourceMap, processEnrichment } = await module();
   const b = bindings();
@@ -278,16 +289,69 @@ test("concurrent enrichment is idempotent and a stale pending writer cannot over
 test("frame and context ceilings explicitly truncate derived evidence", async () => {
   const { uploadSourceMap, processEnrichment } = await module();
   const b = bindings();
-  await uploadSourceMap(request({ ...map, sourcesContent: ["before\n" + "x".repeat(300) + "\nafter"] }), b.env, project, id);
   await event(b, "large", { stacktrace: { frames: Array.from({ length: 1001 }, () => frame()) } });
   await processEnrichment(b.env);
-  const data = await readJson(b.env, row(b, "large").enrichment_key);
+  const waiting = row(b, "large");
+  assert.equal(waiting.enrichment_status, "pending");
+  assert.notEqual(waiting.enrichment_checked_at, null);
+  const partial = await readJson(b.env, waiting.enrichment_key);
+  assert.equal(partial.truncation_reason, "frame_limit");
+  assert.equal(partial.frames.length, 1000);
+  assert.ok(partial.frames.every(f => f.reason === "missing_source_map"));
+  await uploadSourceMap(request({ ...map, sourcesContent: ["before\n" + "x".repeat(300) + "\nafter"] }), b.env, project, id);
+  vi.advanceTimersByTime(60001);
+  await processEnrichment(b.env);
+  const final = row(b, "large");
+  assert.equal(final.enrichment_status, "failed");
+  const data = await readJson(b.env, final.enrichment_key);
+  assert.equal(data.truncation_reason, "frame_limit");
+  assert.equal(data.mapped_frames, 1000);
   assert.equal(data.processed_frames, 1000);
   assert.equal(data.total_frames, 1001);
   assert.equal(data.truncated, true);
   assert.equal(data.incomplete, true);
   assert.equal(data.frames[0].context_truncated, true);
-  assert.equal(data.frames[0].mapped.context_line.length, 256);
+  assert.equal(data.frames[0].mapped.context_line, "x".repeat(256));
+});
+
+test("byte-capped results sleep until a retained frame's missing map arrives", async () => {
+  const { uploadSourceMap, processEnrichment } = await module();
+  const b = bindings();
+  const otherId = "22345678-1234-4234-8234-123456789abc";
+  await uploadSourceMap(request({ ...map, sources: ["a".repeat(4000)] }), b.env, project, otherId);
+  await event(b, "bytes", { stacktrace: { frames: [frame(), ...Array.from({ length: 500 }, () => frame({ debug_id: otherId }))] } });
+  await processEnrichment(b.env);
+  const waiting = row(b, "bytes");
+  const partial = await readJson(b.env, waiting.enrichment_key);
+  assert.equal(partial.truncation_reason, "output_byte_limit");
+  assert.equal(partial.frames[0].reason, "missing_source_map");
+  assert.equal(waiting.enrichment_status, "pending");
+  vi.advanceTimersByTime(60001);
+  const put = vi.spyOn(b.env.PAYLOADS, "put");
+  await processEnrichment(b.env);
+  assert.equal(put.mock.calls.length, 0);
+  await uploadSourceMap(request(map), b.env, project, id);
+  await processEnrichment(b.env);
+  const final = await readJson(b.env, row(b, "bytes").enrichment_key);
+  assert.equal(final.status, "failed");
+  assert.equal(final.truncation_reason, "output_byte_limit");
+  assert.equal(final.truncated, true);
+  assert.equal(final.incomplete, true);
+  assert.ok(final.processed_frames < final.total_frames);
+  assert.equal(final.mapped_frames, final.processed_frames);
+  assert.equal(final.frames[0].mapped.context_line, "Bearer [Filtered]");
+  b.sqlite.close();
+});
+
+test("source context respects all JavaScript line terminators", async () => {
+  const { uploadSourceMap, processEnrichment } = await module();
+  const b = bindings();
+  await uploadSourceMap(request({ ...map, mappings: "AAGA", sourcesContent: ["zero\rone\r\ntwo\u2028target\u2029four\nfive"] }), b.env, project, id);
+  await event(b, "lines", { stacktrace: { frames: [frame()] } });
+  await processEnrichment(b.env);
+  const { mapped } = (await readJson(b.env, row(b, "lines").enrichment_key)).frames[0];
+  assert.deepEqual([mapped.pre_context, mapped.context_line, mapped.post_context], [["one", "two"], "target", ["four", "five"]]);
+  b.sqlite.close();
 });
 
 test("redacts before clipping source lines and flags absent embedded source context", async () => {

@@ -117,7 +117,7 @@ Bicho accepts `POST /api/:project_id/envelope/` and raw JSON at the legacy `POST
 
 Requests support gzip and deflate compression via `Content-Encoding`. They are limited to 2 MiB on the wire and after decompression, 1 MiB per error event, 100 envelope items, 32 JSON nesting levels and 20,000 structural values per parsed object. Brotli, zstd, base64-wrapped legacy payloads, minidumps and Sentry artifact-bundle uploads are not supported. Upload source maps through Bicho's authenticated map API; captured frames or `debug_meta.images` must supply matching debug IDs.
 
-Successful responses include `accepted`, `rejected` and `discarded`. Unsupported item types, including attachments and sessions, are skipped and counted in `discarded`; their payloads are not stored. Malformed error events reject the batch before persistence. Quota rejection before acceptance returns 429 with `Retry-After` and `X-Sentry-Rate-Limits`; a storage failure returns 503. After an accepted prefix, Bicho returns 200 and lists rejected IDs so clients do not replay the accepted batch. Standard SDKs may ignore that body and drop the rejected remainder. When explicitly resending individual events, keep their `event_id`; retries deduplicate within a project.
+Successful responses include `accepted`, `rejected` and `discarded`. Unsupported item types, including attachments and sessions, are skipped and counted in `discarded`; their payloads are not stored. A single error event can inherit the envelope's `event_id`. For a batch of distinct errors, omit the envelope ID and supply each event's own ID so retries deduplicate. Bicho rejects ambiguous inherited IDs and malformed error events before storing any of the batch. Quota rejection before acceptance returns 429 with `Retry-After` and `X-Sentry-Rate-Limits`; a storage failure returns 503. After an accepted prefix, Bicho returns 200 and lists rejected IDs so clients do not replay the accepted batch. Standard SDKs may ignore that body and drop the rejected remainder. When explicitly resending individual events, keep their `event_id`; retries deduplicate within a project.
 
 Interoperability tests exercise `@sentry/node` and `@sentry/browser` 11.8.0 serialization and transports, including real HTTP delivery, plus browser-client delivery inside workerd. Compatibility with another SDK depends on its transport and emitted event format.
 
@@ -147,7 +147,7 @@ The payload must follow OTLP's protobuf JSON mapping or binary protobuf schema. 
 
 Full success returns HTTP 200 with an empty export response (`{}` for JSON). Partial acceptance returns HTTP 200 with `partialSuccess.rejectedLogRecords` and a diagnostic message. Exporters must not retry a populated partial-success response. A whole-request failure uses the OTLP status shape and the request encoding, not the REST read API's `{error}` shape. Quotas/storage failures can return 429/503 before any accepted records; respect `Retry-After`.
 
-For retry-safe occurrence counts, provide a stable `log.record.uid` attribute for each emitted record and preserve it across retries. Bicho derives a project-scoped event ID from that UID. Without one, Bicho generates an ID and a resent batch can count as new occurrences; trace/span correlation IDs are not deduplication keys. Equal error messages still group into the same issue but represent separate occurrences.
+For retry-safe occurrence counts, give each record a stable `log.record.uid` and preserve it across retries. Use a nonempty OTLP `stringValue` of at most 512 characters; a numeric attribute is not a valid UID. Bicho derives a project-scoped event ID from that UID. Without one, Bicho generates an ID and a resent batch can count as new occurrences; trace/span correlation IDs are not deduplication keys. Equal error messages still group into the same issue but represent separate occurrences.
 
 Bicho preserves sanitized resources, instrumentation scopes, timestamp precision and raw stack text. The search index uses millisecond timestamps. Recognized stack formats also produce frames for grouping; other formats remain readable as text. Source-map enrichment needs matching debug IDs, which ordinary OTLP stack attributes do not supply.
 
@@ -222,7 +222,7 @@ Lists accept `limit` (1..100, default 50) and `offset` (0..1000000). Issue lists
 
 Issue/event investigation reads accept UTC RFC3339 `from` (inclusive), `to` (exclusive), and up to 16 `tag.KEY=value` predicates. All event predicates must match the same event. Event `q` searches the captured message; issue `q` searches its title. Tags are indexed; message search uses bounded-input substring queries, not a full-text index.
 
-Substring search uses SQLite's ASCII case folding, not Unicode-aware case-insensitive matching.
+For Sentry events, message search covers the first 16,384 UTF-16 code units. The stored event retains the full filtered message, and null tags are not indexed. Substring search uses SQLite's ASCII case folding, not Unicode-aware case-insensitive matching.
 
 Follow `next_cursor` with unchanged filters for snapshot event membership and ordering, including issue-detail event pages. Do not combine a cursor with a nonzero offset. Issue statuses and all-time counts remain live, as provenance states. `has_more` reports whether another page exists. On cursor requests, `next_offset` is null because offset continuation is unavailable, not because results are exhausted. Offset pagination remains available for older consumers. `matched_count` is separate from the all-time issue count.
 
@@ -310,7 +310,7 @@ For MCP clients supporting a URL and custom headers:
 
 Each project defaults to 1000 new events per UTC hour. Set `hourly_limit` when creating a project through the API or MCP, or pass `--hourly-limit=1000` to the local generator. D1 enforces quotas atomically, including concurrent requests. Duplicate occurrence UIDs do not consume quota; rejections before acceptance return 429 and `Retry-After`.
 
-Known credential keys, Basic/Bearer strings and credential URL/query values are filtered before indexing and storage. This cannot remove arbitrary secrets or PII embedded in prose or source code. Send only data you intend administrators and connected agents to read. Stored evidence is compact and gzip-compressed in R2.
+Before indexing or storing a new event, Bicho filters known credential fields, including Sentry request cookies and the `X-Bicho-Secret` header. It also filters Basic/Bearer credentials and known credential fields in URLs and query strings. It cannot remove arbitrary secrets or PII embedded in prose or source code. Filter changes do not rewrite stored events. Send only data you intend administrators and connected agents to read. Stored evidence is compact and gzip-compressed in R2.
 
 R2 is written before the D1 index. An ambiguous D1 failure can leave an unreferenced object; Bicho retains it rather than risk deleting committed evidence. Grouping uses exception type/message and the most recent recognized stack location. It does not normalize changing IDs/URLs or infer root causes.
 

@@ -167,13 +167,20 @@ test("processing health separates project counts from global processor state wit
 });
 
 test("RFC3339 fractions preserve submillisecond range boundaries and reject equivalent endpoints", async () => {
-  const { searchEvents } = await api();
+  const { searchEvents, eventStats } = await api();
   const f = bindings();
   add(f, 1);
   const included = await (await searchEvents(url("to=2026-10-01T10:00:00.0000000001Z"), f.env, project)).json();
   assert.equal(included.events.length, 1);
   const excluded = await (await searchEvents(url("from=2026-10-01T10:00:00.0000000001Z"), f.env, project)).json();
   assert.equal(excluded.events.length, 0);
+  const narrow = url("from=2026-10-01T10:00:00Z&to=2026-10-01T10:00:00.0009Z");
+  assert.equal((await (await eventStats(narrow, f.env, project)).json()).matching_count, 1);
+  await assert.rejects(eventStats(url("from=2026-01-01T00:00:00Z&to=2026-04-01T00:00:00.0001Z&bucket=day"), f.env, project), { status: 400 });
+  await assert.rejects(eventStats(url("from=2026-01-01T00:00:00.0001Z&to=2026-04-01T00:00:00.0001Z&bucket=hour"), f.env, project), { status: 400 });
+  const day = await (await eventStats(url("to=2026-10-02T10:00:00.0009Z"), f.env, project)).json();
+  assert.equal(day.provenance.filters.from, "2026-10-01T10:00:00.0009Z");
+  assert.equal(day.matching_count, 0);
   await assert.rejects(searchEvents(url("from=2026-10-01T10:00:00.100Z&to=2026-10-01T10:00:00.1000Z"), f.env, project), { status: 400 });
   await assert.rejects(searchEvents(url("limit=1&limit=2"), f.env, project), { status: 400 });
 });
