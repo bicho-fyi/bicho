@@ -197,14 +197,15 @@ test.each([
   } finally { sqlite.close(); }
 });
 
-test.each([true, false])("multiline V8 headers do not consume the frame budget (message attribute: %s)", async hasMessage => {
+test.each(["attribute", "body", "stack only"])("multiline V8 headers do not consume the frame budget (message: %s)", async source => {
   const { env, sqlite } = bindings();
   try {
-    const message = (hasMessage ? "validation\n    at example (docs.js:5:7)\n" : "validation\n") + "detail\n".repeat(210);
+    const message = (source === "stack only" ? "validation\n" : "validation\n    at example (docs.js:5:7)\n") + "detail\n".repeat(210);
     for (const leaf of ["charge", "refund"]) {
       const stack = `TypeError: ${message}\n    at ${leaf} (app.js:12:4)`;
-      const attributes = [attr("exception.stacktrace", stack), ...(hasMessage ? [attr("exception.message", message)] : [])];
-      expect((await send(env, request([{ attributes }]))).status).toBe(200);
+      const attributes = [attr("exception.stacktrace", stack), ...(source === "attribute" ? [attr("exception.message", message)] : [])];
+      const body = source === "body" ? { stringValue: message } : undefined;
+      expect((await send(env, request([{ attributes, body }]))).status).toBe(200);
     }
     expect(sqlite.prepare("SELECT event_count FROM issues").all()).toEqual([{ event_count: 1 }, { event_count: 1 }]);
     for (const { id } of sqlite.prepare("SELECT id FROM events").all()) {

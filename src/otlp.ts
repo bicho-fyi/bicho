@@ -72,12 +72,12 @@ function sanitize(value: unknown): unknown {
   }
   return Object.fromEntries(Object.entries(obj).map(([key, item]) => [key, sanitize(item)]));
 }
-function frames(stack: string, message: unknown): JsonObject[] {
+function frames(stack: string, message: string): JsonObject[] {
   const result: JsonObject[] = [];
   const heading = /^[^:\r\n]{1,512}: /.exec(stack);
   if (heading) {
-    const end = heading[0].length + (typeof message === "string" ? message.length : 0);
-    if (typeof message === "string" && stack.startsWith(message, heading[0].length) && /^\r?\n/.test(stack.slice(end, end + 2))) stack = stack.slice(end).trimStart();
+    const end = heading[0].length + message.length;
+    if (stack.startsWith(message, heading[0].length) && /^\r?\n/.test(stack.slice(end, end + 2))) stack = stack.slice(end).trimStart();
     else if (/^(?:[\w.]*Error|DOMException): /.test(stack)) {
       const first = stack.search(/^[ \t]+at /m);
       if (first >= 0) stack = stack.slice(first);
@@ -123,11 +123,12 @@ async function normalize(capture: ReturnType<typeof records>[number], project: P
   const exception = ["exception.type", "exception.message", "exception.stacktrace"].some(key => typeof attrs[key] === "string" && attrs[key] !== "");
   if (!exception && severity < 17) return null;
   const id = uid === undefined ? crypto.randomUUID().replaceAll("-", "") : (await hash(JSON.stringify(["otlp", project.id, uid]))).slice(0, 32);
-  const derived = frames(typeof attrs["exception.stacktrace"] === "string" ? attrs["exception.stacktrace"] : "", attrs["exception.message"]);
+
   const tags = Object.fromEntries(Object.entries({ ...res, ...attrs }).filter(([key, value]) => key.length <= 128 && ["string", "number", "boolean"].includes(typeof value) && String(value).length <= 512).slice(0, 32));
   const nanos = BigInt(String(log.timeUnixNano ?? "0")) || BigInt(String(log.observedTimeUnixNano ?? "0"));
   const body = log.body ? anyValue(object(log.body)) : "Unknown error";
   const message = typeof attrs["exception.message"] === "string" ? attrs["exception.message"] : typeof body === "string" ? body : JSON.stringify(body) ?? "Unknown error";
+  const derived = frames(typeof attrs["exception.stacktrace"] === "string" ? attrs["exception.stacktrace"] : "", message);
   const text = (value: unknown) => typeof value === "string" ? value.slice(0, 512) : undefined;
   const event: JsonObject = {
     event_id: id, payload_format: "otlp.logs.v1", otlp: captured, derived: { frames: derived }, message: message.slice(0, 16384),

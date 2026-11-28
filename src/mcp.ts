@@ -35,7 +35,7 @@ function query(values: Record<string, unknown>): string {
 }
 
 export async function handleMcp(request: Request, api: (path: string, init?: RequestInit) => Response | Promise<Response>): Promise<Response> {
-  const server = new McpServer({ name: "bicho", version: "1.1.0" });
+  const server = new McpServer({ name: "bicho", version: "1.1.1" });
   async function callApi(path: string, init?: RequestInit): Promise<CallToolResult> {
     const url = new URL(path, "https://bicho.internal");
     let response: Response;
